@@ -3,8 +3,7 @@ name: CyberIntel - Monitorização contínua
 on:
   workflow_dispatch:
   schedule:
-    # A cada cinco minutos, fora do início da hora. Sujeito a atrasos.
-    - cron: "2-57/5 * * * *"
+  - cron: "3,8,13,18,23,28,33,38,43,48,53,58 * * * *"
 
 permissions:
   contents: write
