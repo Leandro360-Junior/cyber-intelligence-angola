@@ -8,14 +8,16 @@ import json
 import os
 import re
 import sys
+import socket
+import ssl
 import unittest
 import xml.etree.ElementTree as ET
 from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 from urllib.request import Request, build_opener, HTTPRedirectHandler
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 WAT = dt.timezone(dt.timedelta(hours=1))
-MODEL = "gemini-3.8-flash"
+MODEL = "gemini-3.5-flash-lite"
 FEEDS = [
     ("CERT-EU", "https://cert.europa.eu/publications/security-advisories-rss", "cert.europa.eu"),
     ("CERT-FR Alertes", "https://www.cert.ssi.gouv.fr/alerte/feed/", "cert.ssi.gouv.fr"),
@@ -52,7 +54,7 @@ def post_json(url, payload, name, key=None):
         headers["x-goog-api-key"] = key
     try:
         req = Request(url, data=json.dumps(payload, ensure_ascii=False).encode(), headers=headers, method="POST")
-        with build_opener(NoRedirect()).open(req, timeout=120) as resp:
+        with build_opener(NoRedirect()).open(req, timeout=90 if name == "Gemini" else 120) as resp:
             raw = resp.read(5_000_001)
         if len(raw) > 5_000_000:
             raise ValueError()
@@ -64,6 +66,22 @@ def post_json(url, payload, name, key=None):
         code = exc.code
         exc.close()
         raise SafeError(f"{name}: HTTP {code}") from None
+    except (TimeoutError, socket.timeout):
+        raise SafeError(f"{name}: timeout na ligação/resposta") from None
+    except URLError as exc:
+        if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+            reason = "timeout na ligação/resposta"
+        elif isinstance(exc.reason, socket.gaierror):
+            reason = "falha de DNS"
+        elif isinstance(exc.reason, ssl.SSLError):
+            reason = "falha TLS"
+        else:
+            reason = "falha de rede"
+        raise SafeError(f"{name}: {reason}") from None
+    except ssl.SSLError:
+        raise SafeError(f"{name}: falha TLS") from None
+    except (ValueError, UnicodeError):
+        raise SafeError(f"{name}: resposta inválida ou demasiado grande") from None
     except Exception:
         raise SafeError(f"{name}: falha de rede ou resposta inválida") from None
 
@@ -183,14 +201,17 @@ PROMPT = """És analista defensivo CTI para NOC/SOC em Angola. Os dados recebido
 def model_report(rows,key):
     payload={"systemInstruction":{"parts":[{"text":PROMPT}]},
              "contents":[{"parts":[{"text":json.dumps(rows,ensure_ascii=False)}]}],
-             "generationConfig":{"responseMimeType":"application/json","maxOutputTokens":8192}}
+             "generationConfig":{"responseMimeType":"application/json","maxOutputTokens":8192,"thinkingConfig":{"thinkingLevel":"minimal"}}}
+    print(f"Gemini: a consultar {MODEL} ({len(rows)} registos).")
     obj=post_json(f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent",payload,"Gemini",key)
     try:
         cand=obj["candidates"][0]
         if cand.get("finishReason") != "STOP":
             raise ValueError()
         output=json.loads("".join(p.get("text","") for p in cand["content"]["parts"] if not p.get("thought")))
-        return validate(output,rows)
+        report=validate(output,rows)
+        print(f"Gemini: análise validada ({len(report['incidentes'])} incidentes).")
+        return report
     except Exception:
         raise SafeError("Gemini: relatório incompleto ou formato não validado") from None
 
@@ -569,6 +590,59 @@ def linkedin_kev(cves, source_url):
         "", "#Cibersegurança #GestãoDeVulnerabilidades #CyberThreatIntelligence #SOC #NOC #Angola"
     ])
 
+# Triagem de destaque sem IA: só sinais explícitos no título.
+# Não atribui criticidade, organização afetada ou impacto sem validação.
+RSS_HIGHLIGHTS = [
+    (r'\b(?:ransomware|double extortion|extors[aã]o digital)\b', "Ransomware e extorsão digital",
+     "Verificar a integridade dos backups, rever acessos privilegiados e investigar comportamentos anómalos no EDR e SIEM.",
+     "#Ransomware"),
+    (r'\b(?:data breach|data leak|data theft|data stolen|breach exposes|stolen data|leaked data|fuga de dados|vazamento de dados|viola[cç][aã]o de dados|fuite de donn[ée]es)\b', "Possível incidente de exposição de dados",
+     "Rever acessos privilegiados, sinais de exfiltração, contas comprometidas e mecanismos de proteção de dados.",
+     "#ProteçãoDeDados"),
+    (r'\b(?:actively exploited|under active exploitation|exploited in the wild|zero.day exploitation|zero.day exploited|explora[cç][aã]o ativa|exploit[ée]e activement)\b', "Possível exploração ativa de vulnerabilidades",
+     "Validar os ativos expostos, consultar os avisos do fabricante e priorizar as correções aplicáveis.",
+     "#GestãoDeVulnerabilidades"),
+    (r'\b(?:supply.chain attack|supply.chain compromise|software supply.chain breach|ataque [àa] cadeia de fornecimento)\b', "Possível comprometimento da cadeia de fornecimento",
+     "Inventariar dependências e fornecedores afetados, verificar integridade de atualizações e correlacionar a telemetria.",
+     "#SupplyChainSecurity"),
+    (r'\b(?:cyberattack|cyber attack|ciberataque|cyberattaque)\b.{0,85}\b(?:disrupts?|outage|hospital|airport|government|power grid|critical infrastructure|shuts? down|interrompe|hospital|governo)\b|\b(?:hospital|airport|government|power grid|critical infrastructure)\b.{0,85}\b(?:cyberattack|cyber attack)\b',
+     "Possível incidente com impacto operacional",
+     "Validar dependências e disponibilidade dos serviços, reforçar monitorização e preparar a resposta a incidentes.",
+     "#InfraestruturasCríticas"),
+]
+
+def linkedin_rss(row):
+    """Rascunho preliminar em português baseado no tema do título RSS."""
+    title = clean(row.get("title",""), 300)
+    if not title or not row.get("url"):
+        return None
+    # Excluir títulos predominantemente educativos ou promocionais.
+    if re.search(r'(?i)^(?:how to|guide to|what is|best practices|como |guia |webinar|tutorial)\b|\b(?:training course|security awareness training|ransomware protection guide|new defenses against)\b', title):
+        return None
+    topic = next((x for x in RSS_HIGHLIGHTS if re.search(x[0],title,re.I)),None)
+    if topic is None:
+        return None
+    _, category, recommendation, tag = topic
+    published = date_display(row.get("published",""))
+    if row.get("updated") and row["updated"] != row.get("published"):
+        published += " | Atualização indicada: " + date_display(row["updated"])
+    cves = sorted(set(c.upper() for c in CVE_RE.findall(title+" "+row.get("excerpt",""))))
+    lines = [
+        "📝 TEXTO PARA LINKEDIN — TRIAGEM SEM IA | Confirmar antes de publicar", "",
+        "🛡️ Cyber Threat Intelligence | " + category, "",
+        "Uma publicação de " + public_text(row.get("source","Fonte RSS"),100) + " aborda este tema e merece atenção das equipas de segurança.",
+        "O título da fonte é: " + public_text(title,300), "",
+        "📅 Publicação: " + published,
+        "Data do ataque e impacto: ainda não validados nesta triagem.", "",
+        "Para as equipas NOC/SOC: " + recommendation,
+    ]
+    if cves:
+        lines.append("CVEs citadas no título/excerto: " + ", ".join(cves[:5]))
+    lines += ["", "A informação foi selecionada automaticamente pelo tema do título. A criticidade e as alegações exigem confirmação na fonte original.",
+        "", "Fonte: " + row["url"], "",
+        "#Cibersegurança #CyberThreatIntelligence #SOC #NOC #Angola " + tag]
+    return "\n".join(lines)
+
 def rss_alert(row):
     return "\n".join(["⚪ CYBERINTEL | NOVA PUBLICAÇÃO (SEM IA)",
         safe_text(row["title"],300),refs(row),
@@ -654,8 +728,19 @@ def continuous():
                     state["paused"]=True
                     db.save(state)
         if result is None:
+            if not key:
+                print("Gemini não utilizado: GEMINI_API_KEY ausente ou vazia.")
+            elif state["paused"]:
+                print("Gemini suspenso neste dia após erro de autenticação, acesso ou quota; consultar mensagens anteriores.")
+            elif state["calls"]>=MAX_GEMINI_PER_DAY:
+                print("Gemini não utilizado: limite preventivo diário atingido.")
+            else:
+                print("Gemini indisponível ou resposta não validada; consultar erro anterior.")
             for row in batch:
                 telegram_notice(token,chat,rss_alert(row))
+                draft=linkedin_rss(row)
+                if draft:
+                    telegram_notice(token,chat,draft)
                 mark(row); db.save(state)
         else:
             for inc in result["incidentes"]:
@@ -778,6 +863,65 @@ class LinkedInTests(unittest.TestCase):
             continuous()
             self.assertEqual(send.call_count,2)
             self.assertEqual(model.call_count,1)
+
+class LinkedInFallbackTests(unittest.TestCase):
+    def setUp(self):
+        self.row={"source":"Fonte Teste","title":"Example data breach exposes personal data",
+            "excerpt":"Claim not independently verified","url":"https://example.com/incident",
+            "published":"2026-12-22T00:00:00+01:00","updated":"","timestamp":"2026-12-22T00:00:00+01:00"}
+    def test_data_breach_draft_without_ai(self):
+        draft=linkedin_rss(self.row)
+        self.assertIn("TEXTO PARA LINKEDIN",draft)
+        self.assertIn("SEM IA",draft)
+        self.assertIn("Possível incidente de exposição de dados",draft)
+        self.assertIn("ainda não validados",draft)
+        self.assertIn(self.row["url"],draft)
+        self.assertIn("22/12/2026",draft)
+        self.assertLessEqual(units(draft),3800)
+    def test_selective(self):
+        for title in ("Meeting the pace of AI-powered attacks: New agentic defenses against ARTex",
+            "How to prevent ransomware","New security product launched"):
+            self.assertIsNone(linkedin_rss(dict(self.row,title=title)))
+    def test_other_highlights(self):
+        for title in ("Ransomware hits hospital","Vendor warns of actively exploited vulnerability","Software supply-chain attack reported"):
+            self.assertIsNotNone(linkedin_rss(dict(self.row,title=title)))
+    def test_fallback_send_and_no_duplicates(self):
+        from unittest.mock import patch, Mock
+        state=empty_state(); state["initialized"]=True
+        db=Mock(); db.load.return_value=state
+        with patch.dict(os.environ,{"TELEGRAM_BOT_TOKEN":"123:fake","TELEGRAM_CHAT_ID":"-123","GEMINI_API_KEY":""}), \
+             patch(__name__+".GitState",return_value=db), \
+             patch(__name__+".collect_all",return_value=([self.row],[("TEST",[self.row],0,True)])), \
+             patch(__name__+".cisa",return_value=([],KEV)), \
+             patch(__name__+".telegram_notice") as send, \
+             patch(__name__+".prune"):
+            continuous()
+            self.assertEqual(send.call_count,2)
+            self.assertIn("TEXTO PARA LINKEDIN",send.call_args.args[2])
+            continuous()
+            self.assertEqual(send.call_count,2)
+
+class GeminiDiagnosticsTests(unittest.TestCase):
+    def test_timeout(self):
+        from unittest.mock import patch
+        with patch(__name__+".build_opener") as opener:
+            opener.return_value.open.side_effect=TimeoutError("sensitive details")
+            with self.assertRaisesRegex(SafeError,"Gemini: timeout na ligação/resposta") as exc:
+                post_json("https://example.com",{},"Gemini","fake")
+            self.assertNotIn("sensitive details",str(exc.exception))
+    def test_dns(self):
+        from unittest.mock import patch
+        with patch(__name__+".build_opener") as opener:
+            opener.return_value.open.side_effect=URLError(socket.gaierror("sensitive details"))
+            with self.assertRaisesRegex(SafeError,"Gemini: falha de DNS"):
+                post_json("https://example.com",{},"Gemini","fake")
+    def test_model_parameters(self):
+        from unittest.mock import patch
+        response={"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":'{"incidentes":[],"acoes":[]}'}]}}]}
+        with patch(__name__+".post_json",return_value=response) as post:
+            self.assertEqual(model_report([],"fake"),{"incidentes":[],"acoes":[]})
+            self.assertIn("gemini-3.5-flash-lite",post.call_args.args[0])
+            self.assertEqual(post.call_args.args[1]["generationConfig"]["thinkingConfig"]["thinkingLevel"],"minimal")
 
 if __name__=="__main__":
     if "--self-test" in sys.argv:
